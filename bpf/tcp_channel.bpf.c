@@ -176,19 +176,26 @@ int BPF_PROG(tcp_sendmsg_exit,
     return 0;
 }
 
+/* The return value is read with bpf_get_func_ret() (kernel >= 5.17), NOT as a
+ * positional BPF_PROG argument. fexit places `ret` right after the LAST
+ * argument of the traced function, and tcp_recvmsg keeps changing its arity:
+ *   < 5.19  (sk, msg, len, nonblock, flags, addr_len)   ret = ctx[6]
+ *   5.19+   (sk, msg, len, flags, addr_len)             ret = ctx[5]
+ *   7.0     (sk, msg, len, flags)                       ret = ctx[4]
+ * A program that hardcodes the 5.19 slot is REJECTED by the 7.0 verifier
+ * ("func 'tcp_recvmsg' doesn't have 6-th argument", -EACCES) and on < 5.19
+ * silently reads a pointer as ret. The helper asks the trampoline, which knows
+ * the real argument count, so one program fits every signature. Only `sk`
+ * (always the first argument) is taken positionally. */
 SEC("fexit/tcp_recvmsg")
-int BPF_PROG(tcp_recvmsg_exit,
-             struct sock *sk,
-             struct msghdr *msg,
-             size_t len,
-             int flags,
-             int *addr_len,
-             int ret)
+int BPF_PROG(tcp_recvmsg_exit, struct sock *sk)
 {
-    (void)msg;
-    (void)len;
-    (void)flags;
-    (void)addr_len;
+    __u64 raw_ret = 0;
+    int ret;
+
+    if (bpf_get_func_ret(ctx, &raw_ret) < 0)
+        return 0;
+    ret = (int)raw_ret;
     if (ret > 0)
         return account_tcp_flow(sk, 0, (__u64)ret, 0, 1, 0, 0);
     return 0;

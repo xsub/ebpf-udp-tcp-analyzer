@@ -146,21 +146,28 @@ static __always_inline int account_udp_flow(
     return 0;
 }
 
-/* Sygnatura post-5.19: udp_recvmsg(sk, msg, len, flags, addr_len) -> ret.
- * Bramka userspace (refuse_pre519_udp_recvmsg) odrzuca jądra < 5.19, gdzie doszedłby
- * parametr `noblock` i slot `ret` czytałby wskaźnik addr_len (śmieci). */
+/* Sygnatura udp_recvmsg zmienia liczbę argumentów między jądrami:
+ *   5.19+  (sk, msg, len, flags, addr_len)   ret = ctx[5]
+ *   7.0    (sk, msg, len, flags)             ret = ctx[4]
+ * fexit kładzie `ret` ZA ostatnim argumentem, więc pozycyjne `int ret` pasuje do
+ * jednej sygnatury, a na innej weryfikator odrzuca program (7.0: "doesn't have
+ * 6-th argument", -EACCES). Wartość zwrotną bierzemy przez bpf_get_func_ret()
+ * (>= 5.17) — trampolina zna prawdziwą liczbę argumentów. Pozycyjnie zostają
+ * tylko sk i flags, wspólne dla 5.19+ i 7.0. Bramka userspace
+ * (refuse_pre519_udp_recvmsg) dalej odrzuca jądra < 5.19, gdzie na miejscu
+ * `flags` stałby `noblock`. */
 SEC("fexit/udp_recvmsg")
 int BPF_PROG(udp_recvmsg_exit,
              struct sock *sk,
              struct msghdr *msg,
              size_t len,
-             int flags,
-             int *addr_len,
-             int ret)
+             int flags)
 {
+    __u64 raw_ret = 0;
+    int ret;
+
     (void)msg;
     (void)len;
-    (void)addr_len;
 
     /* peek nie konsumuje datagramu (policzylibyśmy go dwa razy); errqueue to
      * kolejka błędów, nie realny ruch — patrz nagłówek pliku. */
@@ -169,6 +176,9 @@ int BPF_PROG(udp_recvmsg_exit,
 
     /* recvmmsg woła udp_recvmsg RAZ NA DATAGRAM, więc ret = bajty jednego datagramu,
      * a rx_calls rośnie o 1 per datagram — granularność per-datagram za darmo. */
+    if (bpf_get_func_ret(ctx, &raw_ret) < 0)
+        return 0;
+    ret = (int)raw_ret;
     if (ret > 0)
         return account_udp_flow(sk, (__u64)ret, 1);
     return 0;
